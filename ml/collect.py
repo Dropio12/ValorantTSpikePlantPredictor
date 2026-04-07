@@ -30,7 +30,7 @@ API_KEY = os.getenv("HENRIK_API_KEY", "")
 RAW_DIR = Path(__file__).parent.parent / "data" / "raw" / "matches"
 PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
 REGIONS = ["na", "eu"]
-RPM = 28  # requests per minute (safety margin below 30)
+RPM = 15  # conservative — free tier global limits hit hard
 
 HEADERS = {"Authorization": API_KEY} if API_KEY else {}
 
@@ -48,18 +48,20 @@ class RateLimitedClient:
             try:
                 resp = await self._client.get(url, params=params)
                 if resp.status_code == 429:
-                    retry_after = int(resp.headers.get("Retry-After", 10))
-                    print(f"\n  [rate limit] sleeping {retry_after}s")
-                    await asyncio.sleep(retry_after)
+                    retry_after = int(resp.headers.get("Retry-After", 30))
+                    wait = max(retry_after, 30)  # always wait at least 30s on 429
+                    print(f"\n  [rate limit] sleeping {wait}s")
+                    await asyncio.sleep(wait)
                     continue
                 if resp.status_code == 404:
+                    print(f"\n  [404] {url}")
                     return None
                 if resp.status_code != 200:
                     print(f"\n  [warn] {resp.status_code} for {url}")
                     return None
                 await asyncio.sleep(self._interval)
                 return resp.json()
-            except (httpx.ReadTimeout, httpx.ConnectError) as e:
+            except httpx.RequestError as e:
                 wait = 5 * (attempt + 1)
                 print(f"\n  [error] {e} — retry in {wait}s")
                 await asyncio.sleep(wait)
@@ -109,7 +111,7 @@ async def fetch_match_list(client: RateLimitedClient, region: str, puuid: str) -
     data = await client.get(url, params={"size": 50, "mode": "competitive"})
     if not data or "data" not in data:
         return []
-    return [m["metadata"]["matchid"] for m in data["data"] if m.get("metadata", {}).get("matchid")]
+    return [m["metadata"]["matchid"] for m in data["data"] if m and isinstance(m, dict) and m.get("metadata") and isinstance(m.get("metadata"), dict) and m["metadata"].get("matchid")]
 
 
 # ---------------------------------------------------------------------------
@@ -146,32 +148,40 @@ def derive_t_color(rounds: list) -> str | None:
     Falls back to kill_events if no plants found.
     """
     for rnd in rounds:
-        if rnd.get("round_num", 99) >= 12:
+        rnd_num = rnd.get("round_num", rnd.get("id", 99))
+        if rnd_num >= 12:
             break
-        pe = rnd.get("plant_events") or {}
-        if pe.get("plant_site"):
-            # The planter is a T-side player
-            planter = pe.get("planted_by") or {}
-            team = planter.get("team")
+        
+        # V4 check
+        pe_v4 = rnd.get("plant")
+        if pe_v4 and pe_v4.get("site"):
+            team = pe_v4.get("player", {}).get("team")
             if team in ("Red", "Blue"):
                 return team
-            # Fallback: check player_stats for who has the plant via kill_events
-            # Use plant_location's nearest player
-            break  # can't determine from plant_events alone without planter field
+                
+        # V3 check
+        pe_v3 = rnd.get("plant_events")
+        if pe_v3 and pe_v3.get("plant_site"):
+            team = pe_v3.get("planted_by", {}).get("team")
+            if team in ("Red", "Blue"):
+                return team
 
-    # Fallback: look at kill_events in early rounds — the team that gets
-    # more "planting side" kills is likely T.  Use side-specific round endings instead.
-    # If round ends with bomb_planted=True and winning_team X, X is T.
     for rnd in rounds:
-        if rnd.get("round_num", 99) >= 12:
+        rnd_num = rnd.get("round_num", rnd.get("id", 99))
+        if rnd_num >= 12:
             break
+        
+        end_type = rnd.get("round_result", rnd.get("result", ""))
+        
         if rnd.get("bomb_planted") and rnd.get("winning_team"):
-            # The winning team on a planted round is T (detonation) unless defused
-            end_type = rnd.get("round_result", "")
+            if "Defuse" not in end_type and "defuse" not in end_type:
+                return rnd["winning_team"]
+                
+        # V4 representation
+        if rnd.get("plant") and rnd.get("winning_team"):
             if "Defuse" not in end_type and "defuse" not in end_type:
                 return rnd["winning_team"]
 
-    # Last resort: not determinable
     return None
 
 
@@ -183,19 +193,47 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
     """Convert a raw match JSON into a list of per-round dicts."""
     data = match_data.get("data", {})
     metadata = data.get("metadata", {})
-    map_name = metadata.get("map", "unknown").lower()
-    match_id = metadata.get("matchid", "")
-    mode = metadata.get("mode", "")
+    raw_map = metadata.get("map") or "unknown"
+    if isinstance(raw_map, dict):
+        map_name = str(raw_map.get("name", "unknown")).lower()
+    else:
+        map_name = str(raw_map).lower()
+        
+    match_id = metadata.get("matchid", metadata.get("match_id", ""))
+    
+    raw_mode = metadata.get("mode") or metadata.get("queue") or "unknown"
+    if isinstance(raw_mode, dict):
+        mode_str = str(raw_mode.get("id", raw_mode.get("name", "unknown"))).lower()
+    else:
+        mode_str = str(raw_mode).lower()
 
-    if mode.lower() not in ("competitive", "ranked"):
+    if mode_str not in ("competitive", "ranked"):
         return []
+
+    # Extract Agent Compositions
+    players_data = data.get("players", [])
+    if isinstance(players_data, dict):
+        all_players = players_data.get("all_players", [])
+    else:
+        all_players = players_data
+
+    team_agents = {"Red": [], "Blue": []}
+    for p in all_players:
+        team = (p.get("team_id") or p.get("team") or "").capitalize()
+        agent_dict = p.get("agent")
+        if isinstance(agent_dict, dict):
+            agent_name = agent_dict.get("name")
+        else:
+            agent_name = p.get("character")
+            
+        if team in team_agents and agent_name:
+            team_agents[team].append(agent_name)
 
     rounds = data.get("rounds", [])
     if not rounds:
         return []
 
-    # Sort by round_num to be safe
-    rounds = sorted(rounds, key=lambda r: r.get("round_num", 0))
+    rounds = sorted(rounds, key=lambda r: r.get("round_num", r.get("id", 0)))
 
     t_color = derive_t_color(rounds)
     if t_color is None:
@@ -203,13 +241,14 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
         return []
 
     ct_color = "Blue" if t_color == "Red" else "Red"
+    kills_v4 = data.get("kills", [])
 
     rows = []
     t_score = 0
     ct_score = 0
 
     for rnd in rounds:
-        rnd_num = rnd.get("round_num", -1)
+        rnd_num = rnd.get("round_num", rnd.get("id", -1))
 
         # Sides swap after round 12 (0-indexed: rounds 0-11 first half, 12-23 second)
         if rnd_num >= 12:
@@ -223,29 +262,54 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
         round_winner = "T" if winning_team == effective_t else "CT"
 
         # Plant info
-        pe = rnd.get("plant_events") or {}
-        plant_site = pe.get("plant_site") or "NONE"
-        plant_time_ms = pe.get("plant_time_in_round") if pe.get("plant_site") else None
+        pe_v4 = rnd.get("plant")
+        pe_v3 = rnd.get("plant_events")
+        if pe_v4 and pe_v4.get("site"):
+            plant_site = pe_v4.get("site")
+            plant_time_ms = pe_v4.get("round_time_in_ms")
+        elif pe_v3 and pe_v3.get("plant_site"):
+            plant_site = pe_v3.get("plant_site")
+            plant_time_ms = pe_v3.get("plant_time_in_round")
+        else:
+            plant_site = "NONE"
+            plant_time_ms = None
 
         # Economy: sum T-side player loadout values
-        player_stats = rnd.get("player_stats", [])
+        player_stats = rnd.get("player_stats", rnd.get("stats", []))
         t_loadout_total = 0
         for ps in player_stats:
-            team = (ps.get("player_team") or ps.get("team") or "").capitalize()
+            team_str = ""
+            if "player" in ps and "team" in ps["player"]:
+                team_str = ps["player"]["team"]
+            elif "player_team" in ps:
+                team_str = ps["player_team"]
+            elif "team" in ps:
+                team_str = ps["team"]
+            
+            team = (team_str or "").capitalize()
             if team == effective_t:
-                econ = ps.get("economy", {})
+                econ = ps.get("economy") or {}
                 t_loadout_total += econ.get("loadout_value", 0)
 
         # First kill in the round
-        kill_events = rnd.get("kill_events", [])
         first_kill_time_ms = None
         first_kill_victim_team = None
+        
+        kill_events = rnd.get("kill_events", [])
         if kill_events:
             kill_events_sorted = sorted(kill_events, key=lambda k: k.get("kill_time_in_round", 999999))
             fk = kill_events_sorted[0]
             first_kill_time_ms = fk.get("kill_time_in_round")
-            victim_team = fk.get("victim_team", "")
+            victim_team = (fk.get("victim_team") or "").capitalize()
             first_kill_victim_team = "T" if victim_team == effective_t else "CT"
+        elif kills_v4:
+            round_kills = [k for k in kills_v4 if k.get("round") == rnd_num]
+            if round_kills:
+                round_kills_sorted = sorted(round_kills, key=lambda k: k.get("time_in_round_in_ms", 999999))
+                fk = round_kills_sorted[0]
+                first_kill_time_ms = fk.get("time_in_round_in_ms")
+                victim_team = (fk.get("victim", {}).get("team") or "").capitalize()
+                first_kill_victim_team = "T" if victim_team == effective_t else "CT"
 
         # Skip malformed rounds (surrender artifact: zero economy on full buy maps)
         if t_loadout_total == 0 and rnd_num > 0:
@@ -269,6 +333,8 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
             "first_kill_victim_team": first_kill_victim_team,
             "t_score_start": t_score,
             "ct_score_start": ct_score,
+            "atk_comp": ",".join(sorted(team_agents.get(effective_t, []))),
+            "def_comp": ",".join(sorted(team_agents.get(effective_ct, []))),
         })
 
         if round_winner == "T":
@@ -297,30 +363,44 @@ async def main():
     seed_puuids: dict[str, str] = {}  # puuid -> region
     for region in REGIONS:
         puuids = await fetch_leaderboard(client, region)
-        for p in puuids[:200]:
+        for p in puuids[:200]:  # 200 per region = 400 seeds, huge snowball net
             seed_puuids[p] = region
 
     print(f"\n[seed] Total seed PUUIDs: {len(seed_puuids)}")
 
     # --- Step 2: Collect match IDs from seed players ---
     seen_match_ids = load_seen_ids(RAW_DIR)
-    all_match_ids: dict[str, str] = {}  # match_id -> region
+    match_ids_cache = PROCESSED_DIR / "match_ids.json"
+    
+    all_match_ids: dict[str, str] = {}
+    if match_ids_cache.exists():
+        all_match_ids = json.loads(match_ids_cache.read_text(encoding="utf-8"))
+        print(f"\n[phase 2] Loaded {len(all_match_ids)} match IDs from cache.")
 
-    print("\n[phase 2] Fetching match lists from seed players...")
-    for puuid, region in tqdm(seed_puuids.items(), desc="Match lists"):
-        ids = await fetch_match_list(client, region, puuid)
-        for mid in ids:
-            if mid not in seen_match_ids:
-                all_match_ids[mid] = region
-
-    print(f"[phase 2] {len(all_match_ids)} new match IDs to fetch")
+    # Only fetch if we clearly haven't fetched all 400 yet, or if cache is small
+    # (Checking if all 400 were done is tricky without a separate file, so we just run the fetch loop 
+    # but since it returns overlapping IDs, it will only append NEW ones to the dictionary).
+    # To truly avoid repetitive fetches, we skip if we already have a healthy cache:
+    if len(all_match_ids) < len(seed_puuids) * 10:
+        print("\n[phase 2] Fetching match lists from seed players...")
+        for puuid, region in tqdm(seed_puuids.items(), desc="Match lists"):
+            ids = await fetch_match_list(client, region, puuid)
+            for mid in ids:
+                if mid not in seen_match_ids:
+                    all_match_ids[mid] = region
+            match_ids_cache.write_text(json.dumps(all_match_ids), encoding="utf-8")
+        print(f"[phase 2] {len(all_match_ids)} match IDs ready to fetch details for.")
+    else:
+        print(f"\n[phase 2] Cache is already well-populated. Skipping re-fetch of seed players.")
+        # Filter completed matches out of cache
+        all_match_ids = {k: v for k, v in all_match_ids.items() if k not in seen_match_ids}
 
     # --- Step 3: Fetch match details ---
     print("\n[phase 3] Fetching match details...")
     for match_id, region in tqdm(all_match_ids.items(), desc="Match details"):
         if match_id in seen_match_ids:
             continue
-        url = f"{BASE_URL}/valorant/v3/match/{match_id}"
+        url = f"{BASE_URL}/valorant/v4/match/{region}/{match_id}"
         data = await client.get(url)
         if data:
             save_match_json(RAW_DIR, match_id, data)
@@ -334,8 +414,15 @@ async def main():
     # Fetch match lists for snowballed PUUIDs not already seeded
     new_puuids = snowball - set(seed_puuids.keys())
     print(f"[snowball] Fetching match lists for {len(new_puuids)} new PUUIDs...")
+    
     snowball_match_ids: dict[str, str] = {}
-    for puuid in tqdm(list(new_puuids)[:500], desc="Snowball match lists"):
+    snowball_cache = PROCESSED_DIR / "snowball_match_ids.json"
+    
+    if snowball_cache.exists():
+        snowball_match_ids = json.loads(snowball_cache.read_text(encoding="utf-8"))
+        print(f"[snowball] Loaded {len(snowball_match_ids)} snowball match IDs from cache.")
+
+    for puuid in tqdm(list(new_puuids)[:2000], desc="Snowball match lists"):
         # Guess region from existing matches — default na
         ids = await fetch_match_list(client, "na", puuid)
         if not ids:
@@ -343,13 +430,16 @@ async def main():
         for mid in ids:
             if mid not in seen_match_ids:
                 snowball_match_ids[mid] = "na"
+        
+        # Save cache dynamically so progress isn't lost if stopped
+        snowball_cache.write_text(json.dumps(snowball_match_ids), encoding="utf-8")
 
-    print(f"[snowball] {len(snowball_match_ids)} additional match IDs")
+    print(f"[snowball] {len(snowball_match_ids)} total snowball match IDs to fetch")
 
     for match_id, region in tqdm(snowball_match_ids.items(), desc="Snowball details"):
         if match_id in seen_match_ids:
             continue
-        url = f"{BASE_URL}/valorant/v3/match/{match_id}"
+        url = f"{BASE_URL}/valorant/v4/match/{region}/{match_id}"
         data = await client.get(url)
         if data:
             save_match_json(RAW_DIR, match_id, data)

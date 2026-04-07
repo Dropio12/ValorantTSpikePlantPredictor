@@ -1,1 +1,67 @@
+# ── Secrets & Environment ─────────────────────────────────────────────────────
 .env
+ml/.env
+*.env.*
+!.env.example
+!ml/.env.example
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── ML Models & Large Data ────────────────────────────────────────────────────
+ml/models/
+data/raw/
+data/processed/
+data/*.zip
+*.pkl
+*.joblib
+*.h5
+*.pt
+*.pth
+*.onnx
+
+# ── Temp / Debug files ────────────────────────────────────────────────────────
+temp_*.json
+temp_*.txt
+temp_*.csv
+ml/temp_*.txt
+ml/eval_results*.txt
+ml/eval_utf8*.txt
+
+# ── Node / Frontend ───────────────────────────────────────────────────────────
+node_modules/
+dist/
+.next/
+.nuxt/
+*.local
+
+# ── IDEs & Editors ────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── Claude / AI tools ────────────────────────────────────────────────────────
+.claude/
+
+# ── Match data caches (large) ────────────────────────────────────────────────
+match_ids.json
