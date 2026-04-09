@@ -85,7 +85,7 @@ def _site_streak(rounds) -> int:
     return streak
 
 
-def _build_feature_vector(request, feat_cols: list, map_name: str) -> pd.DataFrame:
+def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings: dict) -> pd.DataFrame:
     rounds = request.rounds
     round_num = request.t_score + request.ct_score
     half = int(round_num >= 12)
@@ -142,17 +142,40 @@ def _build_feature_vector(request, feat_cols: list, map_name: str) -> pd.DataFra
     df = pd.DataFrame([row])
     cat_cols = [
         "economy_type",
-        "last_site", "last_2_site", "last_3_site",
-        "last_outcome", "last_2_outcome", "last_3_outcome",
+        "last_site", "last_2_site", "last_3_site", "last_4_site", "last_5_site",
+        "last_outcome", "last_2_outcome", "last_3_outcome", "last_4_outcome", "last_5_outcome",
         "last_planted_site", "last_planted_outcome",
     ]
     for col in cat_cols:
         if col in df.columns:
             df[col] = df[col].astype("category")
 
-    # Keep only cols the model was trained on
-    available = [c for c in feat_cols if c in df.columns]
-    return df[available]
+    # Hardware Awareness: Ensure all features expected by the model exist (zero-pad missing agent features)
+    for col in feat_cols:
+        if col not in df.columns:
+            df[col] = 0.0
+
+    # Robust Feature Alignment: Map the model's expectation to the request data
+    for col in feat_cols:
+        if col not in df.columns:
+            # Smart Default: Sites/Outcomes get "NONE", numbers get 0
+            if any(x in col for x in ["site", "outcome", "type", "comp"]):
+                df[col] = "NONE"
+            else:
+                df[col] = 0.0
+        
+        # Manual Label Encoding (Ensures no strings reach the model)
+        col_mapping = meta_mappings.get(col)
+        if col_mapping:
+            # Map the string value to its integer ID
+            val = str(df[col].iloc[0])
+            df[col] = col_mapping.get(val, col_mapping.get("NONE", 0))
+            df[col] = df[col].astype("int32")
+        else:
+            # Numeric conversion
+            df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0).astype("float32")
+
+    return df[feat_cols]
 
 
 def _apply_mask_and_normalize(probs: dict, valid_sites: list) -> dict:
@@ -169,7 +192,8 @@ def predict(request) -> dict:
     art = load_model()
     per_map = art["per_map_models"]
     site_mask = art["site_mask"]
-    map_priors = art["map_priors"]
+    map_priors = art.get("map_priors", {})
+    mappings = art.get("mappings", {})
 
     map_name = request.map.lower()
     valid_sites = site_mask.get(map_name, ["A", "B", "C"])
@@ -188,12 +212,17 @@ def predict(request) -> dict:
 
     map_art = per_map[map_name]
     model = map_art["model"]
-    le = map_art["label_encoder"]
     feat_cols = map_art["feature_cols"]
+    
+    # Use global mapping if label_encoder is missing (MapExpert style)
+    if map_art.get("label_encoder") is not None:
+        classes = map_art["label_encoder"].classes_
+    else:
+        site_mapping = mappings.get("next_site", {"A": 0, "B": 1, "C": 2})
+        classes = sorted(site_mapping.keys(), key=lambda x: site_mapping[x])
 
-    X = _build_feature_vector(request, feat_cols, map_name)
+    X = _build_feature_vector(request, feat_cols, map_name, mappings)
     raw_probs = model.predict_proba(X)[0]
-    classes = le.classes_
 
     probs = {cls: float(p) for cls, p in zip(classes, raw_probs)}
     for site in ["A", "B", "C"]:

@@ -44,6 +44,9 @@ temp_*.csv
 ml/temp_*.txt
 ml/eval_results*.txt
 ml/eval_utf8*.txt
+results_view.txt
+final_report.txt
+*.log
 
 # ── Node / Frontend ───────────────────────────────────────────────────────────
 node_modules/

@@ -12,18 +12,17 @@ from pathlib import Path
 
 PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
 
-ECO_THRESHOLD = 10_000
-FORCE_THRESHOLD = 20_000
+# Standard Valorant Economy Thresholds (Avg per player)
+ECO_THRESHOLD = 2100
+FULL_THRESHOLD = 3900
 
-MAPS_3_SITE = {"haven", "lotus", "abyss"}
-
-
-def classify_economy(loadout_total: pd.Series) -> pd.Series:
+def classify_economy_fine(avg_credits: pd.Series) -> pd.Series:
+    """Categorizes economy into Eco (0), Semi/Force (1), or Full Buy (2)."""
     return pd.cut(
-        loadout_total,
-        bins=[-1, ECO_THRESHOLD, FORCE_THRESHOLD, float("inf")],
-        labels=["eco", "force", "full"],
-    )
+        avg_credits,
+        bins=[-1, ECO_THRESHOLD, FULL_THRESHOLD, float("inf")],
+        labels=[0, 1, 2],
+    ).astype(int)
 
 
 def expanding_site_winrate(group: pd.DataFrame, site: str) -> pd.Series:
@@ -115,10 +114,15 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     # --- Base features ---
     df["half"] = (df["round_num"] >= 12).astype(int)
     df["score_diff"] = df["t_score_start"] - df["ct_score_start"]
-    df["economy_type"] = classify_economy(df["t_loadout_total"])
+    
+    # Eco-Momentum (Winning Research Feature)
+    df["att_buy_type"] = classify_economy_fine(df["t_loadout_total"])
+    df["def_loadout_approx"] = df["ct_score_start"] * 3000 # Placeholder since we lack ct_loadout
+    df["def_buy_type"] = classify_economy_fine(df["def_loadout_approx"])
+    df["credit_diff"] = df["t_loadout_total"] - df["def_loadout_approx"]
 
     # --- Standard lag features ---
-    for lag, prefix in [(1, "last"), (2, "last_2"), (3, "last_3")]:
+    for lag, prefix in [(1, "last"), (2, "last_2"), (3, "last_3"), (4, "last_4"), (5, "last_5")]:
         df[f"{prefix}_site"] = df.groupby("match_id")["plant_site"].shift(lag).fillna("NONE")
         df[f"{prefix}_outcome"] = df.groupby("match_id")["round_winner"].shift(lag).fillna("CT")
 
@@ -149,8 +153,9 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     # --- Label: where does T go NEXT round ---
     df["next_site"] = df.groupby("match_id")["plant_site"].shift(-1)
 
-    # Now we know next_site — compute is_repeat_site correctly (no leakage: uses past planted site vs future label)
-    df["is_repeat_site"] = (df["last_planted_site"] == df["next_site"]).astype(int)
+    # is_repeat_site: Did T go to the same site in the current round as the last round they planted?
+    # This is NO LONGER a leak (uses plant_site vs last_planted_site, which are both past/current compared to next_site)
+    df["is_repeat_site"] = (df["plant_site"] == df["last_planted_site"]).astype(int)
 
     # --- Filter rows ---
     df = df[df["next_site"].notna()]
@@ -167,9 +172,9 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # --- Encode categoricals ---
     cat_cols = [
-        "map", "economy_type",
-        "last_site", "last_2_site", "last_3_site",
-        "last_outcome", "last_2_outcome", "last_3_outcome",
+        "map",
+        "last_site", "last_2_site", "last_3_site", "last_4_site", "last_5_site",
+        "last_outcome", "last_2_outcome", "last_3_outcome", "last_4_outcome", "last_5_outcome",
         "last_planted_site", "last_planted_outcome",
     ]
     for col in cat_cols:
@@ -181,11 +186,14 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
 
 BASE_FEATURE_COLS = [
     # map intentionally excluded — per-map models don't need it
-    "round_num", "half", "score_diff", "economy_type",
-    # standard lags
+    "round_num", "half", "score_diff",
+    "att_buy_type", "def_buy_type", "credit_diff",
+    # standard lags (5-round Temporal Memory)
     "last_site", "last_outcome",
     "last_2_site", "last_2_outcome",
     "last_3_site", "last_3_outcome",
+    "last_4_site", "last_4_outcome",
+    "last_5_site", "last_5_outcome",
     # winrates + counts
     "site_A_winrate", "site_B_winrate", "site_C_winrate",
     "times_gone_A_half", "times_gone_B_half", "times_gone_C_half",
@@ -194,7 +202,7 @@ BASE_FEATURE_COLS = [
     "rounds_since_plant",
     "rounds_since_A", "rounds_since_B", "rounds_since_C",
     "site_streak",
-    "is_repeat_site",
+    # "is_repeat_site",  # Suspicious high signal
     # kill timing
     "last_had_plant", "first_kill_time_last",
 ]

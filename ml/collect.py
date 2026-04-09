@@ -1,21 +1,23 @@
 """
 Phase 1: Data Collection
-Fetches high-elo Valorant match data from Henrik's API.
+Fetches Valorant match data from Henrik's API.
 
-Steps:
-  1. Seed from Radiant leaderboard (NA + EU)
-  2. Collect match lists per PUUID
-  3. Snowball: extract all PUUIDs seen in matches, keep those appearing 3+ times
-  4. Fetch full match detail for all unique match IDs
-  5. Parse rounds into rows and save to data/processed/rounds.csv
+Modes:
+  radiant (default): Seeds from Radiant leaderboard (NA + EU).
+                     Output: data/raw/matches/, data/processed/rounds.csv
+  low-elo:           Seeds from data/seeds_low_elo.txt (one PUUID per line).
+                     Output: data/raw/matches_low_elo/, data/processed/rounds_low_elo.csv
 
-Run: python ml/collect.py
+Run:
+  python ml/collect.py                   # Radiant mode
+  python ml/collect.py --mode low-elo    # Low-elo mode
 """
 
 import os
 import json
 import asyncio
 import csv
+import argparse
 from pathlib import Path
 from collections import defaultdict
 
@@ -27,8 +29,11 @@ load_dotenv(Path(__file__).parent / ".env")
 
 BASE_URL = "https://api.henrikdev.xyz"
 API_KEY = os.getenv("HENRIK_API_KEY", "")
-RAW_DIR = Path(__file__).parent.parent / "data" / "raw" / "matches"
-PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
+DATA_DIR = Path(__file__).parent.parent / "data"
+RAW_DIR = DATA_DIR / "raw" / "matches"
+RAW_DIR_LOW_ELO = DATA_DIR / "raw" / "matches_low_elo"
+PROCESSED_DIR = DATA_DIR / "processed"
+SEEDS_LOW_ELO = DATA_DIR / "seeds_low_elo.txt"
 REGIONS = ["na", "eu"]
 RPM = 15  # conservative — free tier global limits hit hard
 
@@ -105,10 +110,30 @@ async def fetch_leaderboard(client: RateLimitedClient, region: str) -> list[str]
 # Step 2: Match list per PUUID
 # ---------------------------------------------------------------------------
 
-async def fetch_match_list(client: RateLimitedClient, region: str, puuid: str) -> list[str]:
+async def fetch_match_list(client: RateLimitedClient, region: str, puuid: str, debug: bool = False) -> list[str]:
     """Return match IDs from a player's recent history."""
     url = f"{BASE_URL}/valorant/v3/by-puuid/matches/{region}/{puuid}"
-    data = await client.get(url, params={"size": 50, "mode": "competitive"})
+    # Henrik v3 uses "filter" (not "mode") for queue type
+    data = await client.get(url, params={"size": 50, "filter": "competitive"})
+    if debug:
+        print(f"\n  [debug] fetch_match_list({region}, {puuid[:8]}...)")
+        if data is None:
+            print("  [debug] response: None (request failed or non-200)")
+        else:
+            keys = list(data.keys()) if isinstance(data, dict) else type(data).__name__
+            print(f"  [debug] response keys: {keys}, status: {data.get('status')}")
+            if "data" not in (data or {}):
+                print(f"  [debug] full response: {json.dumps(data)[:500]}")
+            else:
+                n = len(data["data"])
+                print(f"  [debug] data length: {n}")
+                if n == 0:
+                    # Retry without filter to check if account has ANY matches at all
+                    data2 = await client.get(url, params={"size": 5})
+                    n2 = len(data2.get("data", [])) if data2 else 0
+                    print(f"  [debug] retry without filter → {n2} matches")
+                    if n2 == 0:
+                        print("  [debug] Account has no matches in Henrik's cache. Try playing a game first.")
     if not data or "data" not in data:
         return []
     return [m["metadata"]["matchid"] for m in data["data"] if m and isinstance(m, dict) and m.get("metadata") and isinstance(m.get("metadata"), dict) and m["metadata"].get("matchid")]
@@ -350,49 +375,107 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 async def main():
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Collect Valorant match data")
+    parser.add_argument(
+        "--mode",
+        choices=["radiant", "low-elo"],
+        default="radiant",
+        help="radiant: seed from leaderboard (default). low-elo: seed from seeds_low_elo.txt",
+    )
+    args = parser.parse_args()
+    low_elo = args.mode == "low-elo"
+
+    # Mode-specific paths
+    raw_dir = RAW_DIR_LOW_ELO if low_elo else RAW_DIR
+    csv_filename = "rounds_low_elo.csv" if low_elo else "rounds.csv"
+    match_ids_filename = "match_ids_low_elo.json" if low_elo else "match_ids.json"
+    snowball_filename = "snowball_match_ids_low_elo.json" if low_elo else "snowball_match_ids.json"
+    snowball_min = 2 if low_elo else 3  # fewer seed matches in low-elo mode
+
+    raw_dir.mkdir(parents=True, exist_ok=True)
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
     if not API_KEY:
         print("[error] No HENRIK_API_KEY found. Copy ml/.env.example to ml/.env and add your key.")
         return
 
+    print(f"[mode] {'low-elo' if low_elo else 'radiant'}")
     client = RateLimitedClient()
 
-    # --- Step 1: Leaderboard seed ---
+    # --- Step 1: Seed PUUIDs ---
     seed_puuids: dict[str, str] = {}  # puuid -> region
-    for region in REGIONS:
-        puuids = await fetch_leaderboard(client, region)
-        for p in puuids[:200]:  # 200 per region = 400 seeds, huge snowball net
-            seed_puuids[p] = region
 
-    print(f"\n[seed] Total seed PUUIDs: {len(seed_puuids)}")
+    if low_elo:
+        if not SEEDS_LOW_ELO.exists():
+            print(f"[error] Seeds file not found: {SEEDS_LOW_ELO}")
+            return
+        lines = SEEDS_LOW_ELO.read_text(encoding="utf-8").splitlines()
+        resolved_lines = []
+        changed = False
+        for line in lines:
+            entry = line.strip()
+            if not entry:
+                continue
+            if "#" in entry:
+                # name#tag format — resolve to PUUID via Henrik's API
+                name, tag = entry.split("#", 1)
+                print(f"[seed] Resolving {entry} → PUUID...")
+                url = f"{BASE_URL}/valorant/v1/account/{name}/{tag}"
+                acct = await client.get(url)
+                if not acct or "data" not in acct:
+                    print(f"[error] Could not resolve {entry}. Check your Riot ID spelling.")
+                    return
+                puuid = acct["data"].get("puuid")
+                region_hint = acct["data"].get("region", "na").lower()
+                if not puuid:
+                    print(f"[error] No PUUID in response for {entry}: {acct}")
+                    return
+                print(f"[seed] {entry} → {puuid} (region: {region_hint})")
+                seed_puuids[puuid] = region_hint
+                resolved_lines.append(puuid)
+                changed = True
+            else:
+                # Already a raw PUUID
+                resolved_lines.append(entry)
+                seed_puuids[entry] = "na"
+        if changed:
+            # Rewrite seeds file with resolved PUUIDs so we don't re-hit the API next time
+            SEEDS_LOW_ELO.write_text("\n".join(resolved_lines) + "\n", encoding="utf-8")
+            print(f"[seed] Updated {SEEDS_LOW_ELO.name} with resolved PUUIDs")
+        print(f"[seed] Loaded {len(seed_puuids)} PUUIDs from {SEEDS_LOW_ELO.name}")
+    else:
+        for region in REGIONS:
+            puuids = await fetch_leaderboard(client, region)
+            for p in puuids[:200]:  # 200 per region = 400 seeds
+                seed_puuids[p] = region
+        print(f"\n[seed] Total seed PUUIDs: {len(seed_puuids)}")
 
     # --- Step 2: Collect match IDs from seed players ---
-    seen_match_ids = load_seen_ids(RAW_DIR)
-    match_ids_cache = PROCESSED_DIR / "match_ids.json"
-    
+    seen_match_ids = load_seen_ids(raw_dir)
+    match_ids_cache = PROCESSED_DIR / match_ids_filename
+
     all_match_ids: dict[str, str] = {}
     if match_ids_cache.exists():
         all_match_ids = json.loads(match_ids_cache.read_text(encoding="utf-8"))
         print(f"\n[phase 2] Loaded {len(all_match_ids)} match IDs from cache.")
 
-    # Only fetch if we clearly haven't fetched all 400 yet, or if cache is small
-    # (Checking if all 400 were done is tricky without a separate file, so we just run the fetch loop 
-    # but since it returns overlapping IDs, it will only append NEW ones to the dictionary).
-    # To truly avoid repetitive fetches, we skip if we already have a healthy cache:
     if len(all_match_ids) < len(seed_puuids) * 10:
         print("\n[phase 2] Fetching match lists from seed players...")
         for puuid, region in tqdm(seed_puuids.items(), desc="Match lists"):
-            ids = await fetch_match_list(client, region, puuid)
+            ids = await fetch_match_list(client, region, puuid, debug=low_elo)
+            if not ids and low_elo:
+                # try the other region as fallback for low-elo seeds
+                other = "eu" if region == "na" else "na"
+                ids = await fetch_match_list(client, other, puuid, debug=low_elo)
+                if ids:
+                    seed_puuids[puuid] = other  # update region for later use
             for mid in ids:
                 if mid not in seen_match_ids:
-                    all_match_ids[mid] = region
+                    all_match_ids[mid] = seed_puuids[puuid]
             match_ids_cache.write_text(json.dumps(all_match_ids), encoding="utf-8")
-        print(f"[phase 2] {len(all_match_ids)} match IDs ready to fetch details for.")
+        print(f"[phase 2] {len(all_match_ids)} match IDs ready.")
     else:
-        print(f"\n[phase 2] Cache is already well-populated. Skipping re-fetch of seed players.")
-        # Filter completed matches out of cache
+        print(f"\n[phase 2] Cache is well-populated. Skipping re-fetch of seed players.")
         all_match_ids = {k: v for k, v in all_match_ids.items() if k not in seen_match_ids}
 
     # --- Step 3: Fetch match details ---
@@ -403,35 +486,31 @@ async def main():
         url = f"{BASE_URL}/valorant/v4/match/{region}/{match_id}"
         data = await client.get(url)
         if data:
-            save_match_json(RAW_DIR, match_id, data)
+            save_match_json(raw_dir, match_id, data)
             seen_match_ids.add(match_id)
 
-    # --- Step 3b: Snowball — find high-elo PUUIDs from collected matches ---
-    print("\n[snowball] Scanning collected matches for recurring PUUIDs...")
-    snowball = snowball_puuids(RAW_DIR, min_appearances=3)
-    print(f"[snowball] {len(snowball)} high-elo PUUIDs found (appeared in 3+ matches)")
+    # --- Step 3b: Snowball ---
+    print(f"\n[snowball] Scanning collected matches for recurring PUUIDs (min={snowball_min})...")
+    snowball = snowball_puuids(raw_dir, min_appearances=snowball_min)
+    print(f"[snowball] {len(snowball)} PUUIDs found")
 
-    # Fetch match lists for snowballed PUUIDs not already seeded
     new_puuids = snowball - set(seed_puuids.keys())
     print(f"[snowball] Fetching match lists for {len(new_puuids)} new PUUIDs...")
-    
+
     snowball_match_ids: dict[str, str] = {}
-    snowball_cache = PROCESSED_DIR / "snowball_match_ids.json"
-    
+    snowball_cache = PROCESSED_DIR / snowball_filename
+
     if snowball_cache.exists():
         snowball_match_ids = json.loads(snowball_cache.read_text(encoding="utf-8"))
         print(f"[snowball] Loaded {len(snowball_match_ids)} snowball match IDs from cache.")
 
     for puuid in tqdm(list(new_puuids)[:2000], desc="Snowball match lists"):
-        # Guess region from existing matches — default na
         ids = await fetch_match_list(client, "na", puuid)
         if not ids:
             ids = await fetch_match_list(client, "eu", puuid)
         for mid in ids:
             if mid not in seen_match_ids:
                 snowball_match_ids[mid] = "na"
-        
-        # Save cache dynamically so progress isn't lost if stopped
         snowball_cache.write_text(json.dumps(snowball_match_ids), encoding="utf-8")
 
     print(f"[snowball] {len(snowball_match_ids)} total snowball match IDs to fetch")
@@ -442,24 +521,25 @@ async def main():
         url = f"{BASE_URL}/valorant/v4/match/{region}/{match_id}"
         data = await client.get(url)
         if data:
-            save_match_json(RAW_DIR, match_id, data)
+            save_match_json(raw_dir, match_id, data)
             seen_match_ids.add(match_id)
 
     # --- Step 4: Parse all raw matches to CSV ---
-    print("\n[phase 4] Parsing all matches to rounds.csv...")
-    csv_path = PROCESSED_DIR / "rounds.csv"
+    csv_path = PROCESSED_DIR / csv_filename
+    print(f"\n[phase 4] Parsing all matches to {csv_path.name}...")
     fieldnames = [
         "match_id", "map", "round_num", "t_color", "round_winner",
         "plant_site", "plant_time_ms", "t_loadout_total",
         "first_kill_time_ms", "first_kill_victim_team",
         "t_score_start", "ct_score_start",
+        "atk_comp", "def_comp",
     ]
 
     total_rows = 0
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for path in tqdm(list(RAW_DIR.glob("*.json")), desc="Parsing"):
+        for path in tqdm(list(raw_dir.glob("*.json")), desc="Parsing"):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 rows = parse_match_to_rows(data)
