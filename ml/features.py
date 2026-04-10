@@ -176,6 +176,7 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
         "last_site", "last_2_site", "last_3_site", "last_4_site", "last_5_site",
         "last_outcome", "last_2_outcome", "last_3_outcome", "last_4_outcome", "last_5_outcome",
         "last_planted_site", "last_planted_outcome",
+        "first_kill_site",
     ]
     for col in cat_cols:
         if col in df.columns:
@@ -202,7 +203,9 @@ BASE_FEATURE_COLS = [
     "rounds_since_plant",
     "rounds_since_A", "rounds_since_B", "rounds_since_C",
     "site_streak",
-    # "is_repeat_site",  # Suspicious high signal
+    "is_repeat_site",
+    # tactical features
+    "t_ult_count", "ct_ult_count", "first_kill_site",
     # kill timing
     "last_had_plant", "first_kill_time_last",
 ]

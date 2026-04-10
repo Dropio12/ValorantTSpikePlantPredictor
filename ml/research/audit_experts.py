@@ -3,31 +3,34 @@ import pandas as pd
 from pathlib import Path
 from sklearn.metrics import log_loss, accuracy_score
 
-def eval_map(model_path, val_df, label_col, map_id, feat_cols):
+def eval_map(model_path, val_df, label_col, map_id):
     try:
         model = joblib.load(model_path)
         sub = val_df[val_df['map'] == map_id]
         if len(sub) == 0:
             return None, None
         
-        X = sub[feat_cols].apply(pd.to_numeric, errors='coerce').fillna(0)
+        # Use the model's own feature list
+        if hasattr(model, 'feature_names_in_'):
+            feat_cols = list(model.feature_names_in_)
+        else:
+            # Fallback to research_data keys minus label
+            feat_cols = [c for c in sub.columns if c != label_col]
+            
+        X = sub[feat_cols]
         y = sub[label_col]
         
         preds = model.predict(X)
         acc = accuracy_score(y, preds)
         
-        # Safe LogLoss
         try:
             probs = model.predict_proba(X)
-            # Use only labels present in both the model and the data
-            current_labels = np.unique(y)
-            ll = log_loss(y, probs, labels=np.arange(probs.shape[1]))
+            ll = log_loss(y, probs, labels=model.classes_)
         except:
             ll = 0.0
             
         return ll, acc
     except Exception as e:
-        # print(f"Audit err: {e}")
         return None, None
 
 def main():
@@ -66,10 +69,8 @@ def main():
         if m_id is None:
             continue
             
-        feat_cols = per_map_meta[map_name.lower()]['feature_cols']
-        
         try:
-            ll, acc = eval_map(m_path, val, label_col, m_id, feat_cols)
+            ll, acc = eval_map(m_path, val, label_col, m_id)
             if ll is not None:
                 print(f"{map_name:<12} | {acc:<10.2%} | {ll:<8.3f}")
             else:

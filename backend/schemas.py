@@ -7,6 +7,9 @@ class RoundRecord(BaseModel):
     outcome: Literal["T", "CT"]
     had_plant: bool
     first_kill_time_ms: Optional[float] = None
+    first_kill_site: Optional[Literal["A", "B", "C", "MID", "NONE"]] = "NONE"
+    t_ult_count: int = 0
+    ct_ult_count: int = 0
 
 
 class PredictRequest(BaseModel):
@@ -15,6 +18,9 @@ class PredictRequest(BaseModel):
     t_score: int
     ct_score: int
     t_loadout_total: int        # sum of 5 T-side players' loadout values this round
+    t_ult_count: int = 0        # Current round ultimates
+    ct_ult_count: int = 0
+    first_kill_site: Optional[Literal["A", "B", "C", "MID", "NONE"]] = "NONE"
 
 
 class PredictResponse(BaseModel):

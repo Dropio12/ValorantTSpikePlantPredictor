@@ -44,9 +44,6 @@ temp_*.csv
 ml/temp_*.txt
 ml/eval_results*.txt
 ml/eval_utf8*.txt
-results_view.txt
-final_report.txt
-*.log
 
 # ── Node / Frontend ───────────────────────────────────────────────────────────
 node_modules/
@@ -67,4 +64,17 @@ Thumbs.db
 .claude/
 
 # ── Match data caches (large) ────────────────────────────────────────────────
-match_ids.json
+match_ids.json# -- Audit & Logs --
+audit*.txt
+logs/
+
+# -- Folders to ignore --
+tmp/
+ml/research/ancient_inspect/
+ml/research/restore_tmp/
+
+# -- Research Data/Tests --
+ml/research/*.pkl
+ml/research/*.tsv
+ml/research/*.csv
+test_api*.py

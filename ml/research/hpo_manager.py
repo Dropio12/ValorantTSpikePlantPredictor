@@ -63,7 +63,7 @@ def run_deep_search(n_trials=50):
         for m_type in ['xgb', 'rf']:
             print(f"  Optimizing {m_type}...")
             study = optuna.create_study(direction="minimize")
-            study.optimize(lambda t: objective(t, map_id, m_type), n_trials=n_trials)
+            study.optimize(lambda t: objective(t, map_id, m_type), n_trials=150)
             
             if study.best_value < best_map_loss:
                 best_map_loss = study.best_value
@@ -102,4 +102,4 @@ def run_deep_search(n_trials=50):
 if __name__ == "__main__":
     # Ensure optuna output is a bit cleaner
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    run_deep_search(n_trials=20)
+    run_deep_search(n_trials=150)

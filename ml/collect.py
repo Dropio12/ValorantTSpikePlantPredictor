@@ -40,6 +40,43 @@ RPM = 15  # conservative — free tier global limits hit hard
 HEADERS = {"Authorization": API_KEY} if API_KEY else {}
 
 # ---------------------------------------------------------------------------
+# Tactical Feature Constants & Helpers
+# ---------------------------------------------------------------------------
+
+ULT_COSTS = {
+    "Astra": 7, "Breach": 9, "Brimstone": 8, "Chamber": 7, "Clove": 7,
+    "Cypher": 6, "Deadlock": 7, "Fade": 7, "Gekko": 7, "Harbor": 7,
+    "Iso": 7, "Jett": 7, "KAY/O": 7, "Killjoy": 9, "Neon": 7,
+    "Omen": 7, "Phoenix": 6, "Raze": 7, "Reyna": 6, "Sage": 7,
+    "Skye": 7, "Sova": 7, "Tejo": 7, "Viper": 8, "Vyse": 7,
+    "Waylay": 7, "Yoru": 7
+}
+
+CENTROIDS_PATH = PROCESSED_DIR / "site_centroids.json"
+CENTROIDS = {}
+if CENTROIDS_PATH.exists():
+    with open(CENTROIDS_PATH, "r") as f:
+        CENTROIDS = json.load(f)
+
+def get_site_from_coords(map_name, x, y, threshold=4000):
+    """Map (x, y) to the nearest bomb site for the given map."""
+    map_norm = map_name.capitalize()
+    if map_norm not in CENTROIDS:
+        return "MID/UNKNOWN"
+    
+    best_site = "MID"
+    min_dist = threshold
+    
+    for site, coords in CENTROIDS[map_norm].items():
+        dist = ((x - coords['x'])**2 + (y - coords['y'])**2)**0.5
+        if dist < min_dist:
+            min_dist = dist
+            best_site = site
+            
+    return best_site
+
+
+# ---------------------------------------------------------------------------
 # Rate-limited HTTP client
 # ---------------------------------------------------------------------------
 
@@ -272,16 +309,48 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
     t_score = 0
     ct_score = 0
 
+    # Ult Tracking State: puuid -> points
+    player_points = defaultdict(int)
+    # puuid -> agent_name
+    puuid_to_agent = {p.get("puuid"): p.get("character") or (p.get("agent") or {}).get("name") for p in all_players}
     for rnd in rounds:
-        rnd_num = rnd.get("round_num", rnd.get("id", -1))
+        rnd_num = rnd.get("round_num")
+        if rnd_num is None:
+            rnd_num = rnd.get("id", -1)
+        
+        # Ensure rnd_num is an int for comparisons
+        try:
+            rnd_num = int(rnd_num)
+        except (TypeError, ValueError):
+            rnd_num = -1
 
-        # Sides swap after round 12 (0-indexed: rounds 0-11 first half, 12-23 second)
+        # Sides swap after round 12
         if rnd_num >= 12:
             effective_t = ct_color
             effective_ct = t_color
         else:
             effective_t = t_color
             effective_ct = ct_color
+
+        # RESET ULTS at start of halves (Round 0 and Round 12)
+        if rnd_num == 0 or rnd_num == 12:
+            for pid in player_points:
+                player_points[pid] = 0
+
+        # Calculate Available Ults AT START OF ROUND
+        t_ult_count = 0
+        ct_ult_count = 0
+        for p in all_players:
+            pid = p.get("puuid")
+            team_str = (p.get("team_id") or p.get("team") or "")
+            team = team_str.capitalize()
+            agent = puuid_to_agent.get(pid)
+            cost = ULT_COSTS.get(agent, 7)
+            if player_points[pid] >= cost:
+                if team == effective_t:
+                    t_ult_count += 1
+                elif team == effective_ct:
+                    ct_ult_count += 1
 
         winning_team = rnd.get("winning_team", "")
         round_winner = "T" if winning_team == effective_t else "CT"
@@ -299,13 +368,20 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
             plant_site = "NONE"
             plant_time_ms = None
 
-        # Economy: sum T-side player loadout values
+        # Economy & Ult tracking setup
         player_stats = rnd.get("player_stats", rnd.get("stats", []))
         t_loadout_total = 0
+        used_ult = set()
+
         for ps in player_stats:
+            player_obj = ps.get("player")
+            pid = ps.get("player_puuid")
+            if not pid and isinstance(player_obj, dict):
+                pid = player_obj.get("puuid")
+            
             team_str = ""
-            if "player" in ps and "team" in ps["player"]:
-                team_str = ps["player"]["team"]
+            if isinstance(player_obj, dict) and "team" in player_obj:
+                team_str = player_obj["team"]
             elif "player_team" in ps:
                 team_str = ps["player_team"]
             elif "team" in ps:
@@ -316,33 +392,83 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
                 econ = ps.get("economy") or {}
                 t_loadout_total += econ.get("loadout_value", 0)
 
-        # First kill in the round
+            # Check if ultimate was used this round
+            casts = ps.get("ability_casts") or {}
+            # Handle null values in JSON (casts.get("ultimate") could be None)
+            ult_cast_count = casts.get("ultimate") or 0
+            if ult_cast_count > 0:
+                used_ult.add(pid)
+
+        # First kill in the round + Site Resolution
         first_kill_time_ms = None
         first_kill_victim_team = None
+        first_kill_site = "UNKNOWN"
         
         kill_events = rnd.get("kill_events", [])
         if kill_events:
-            kill_events_sorted = sorted(kill_events, key=lambda k: k.get("kill_time_in_round", 999999))
+            kill_events_sorted = sorted(kill_events, key=lambda k: k.get("kill_time_in_round") or 999999)
             fk = kill_events_sorted[0]
             first_kill_time_ms = fk.get("kill_time_in_round")
             victim_team = (fk.get("victim_team") or "").capitalize()
             first_kill_victim_team = "T" if victim_team == effective_t else "CT"
+            
+            # Map location
+            loc = fk.get("location") or {}
+            fk_x = loc.get("x")
+            fk_y = loc.get("y")
+            if fk_x is not None and fk_y is not None:
+                first_kill_site = get_site_from_coords(map_name, fk_x, fk_y)
+                
         elif kills_v4:
             round_kills = [k for k in kills_v4 if k.get("round") == rnd_num]
             if round_kills:
-                round_kills_sorted = sorted(round_kills, key=lambda k: k.get("time_in_round_in_ms", 999999))
+                round_kills_sorted = sorted(round_kills, key=lambda k: k.get("time_in_round_in_ms") or 999999)
                 fk = round_kills_sorted[0]
                 first_kill_time_ms = fk.get("time_in_round_in_ms")
                 victim_team = (fk.get("victim", {}).get("team") or "").capitalize()
                 first_kill_victim_team = "T" if victim_team == effective_t else "CT"
+                
+                # Map location
+                loc = fk.get("location") or {}
+                fk_x = loc.get("x")
+                fk_y = loc.get("y")
+                if fk_x is not None and fk_y is not None:
+                    first_kill_site = get_site_from_coords(map_name, fk_x, fk_y)
 
-        # Skip malformed rounds (surrender artifact: zero economy on full buy maps)
+
+        # Update Ult Points for next round
+        # Kills in this round
+        round_kills_data = [k for k in kills_v4 if k.get("round") == rnd_num] if kills_v4 else rnd.get("kill_events", [])
+        for k in round_kills_data:
+            # Killer gets 1
+            killer_val = k.get("killer") or k.get("killer_puuid") or k.get("player_puuid")
+            killer_pid = killer_val.get("puuid") if isinstance(killer_val, dict) else killer_val
+            if killer_pid: player_points[killer_pid] += 1
+            
+            # Victim gets 1
+            victim_val = k.get("victim")
+            victim_pid = victim_val.get("puuid") if isinstance(victim_val, dict) else victim_val
+            if victim_pid: player_points[victim_pid] += 1
+
+        # Plant points
+        if pe_v4 and pe_v4.get("planter"):
+            player_points[pe_v4["planter"]] += 1
+
+        # Defuse points
+        de_v4 = rnd.get("defuse")
+        if de_v4 and de_v4.get("defuser"):
+            player_points[de_v4["defuser"]] += 1
+
+        # Consume Points
+        for pid in used_ult:
+            agent = puuid_to_agent.get(pid)
+            cost = ULT_COSTS.get(agent, 7)
+            player_points[pid] = max(0, player_points[pid] - cost)
+
+        # Skip malformed rounds
         if t_loadout_total == 0 and rnd_num > 0:
-            # Update score and continue
-            if round_winner == "T":
-                t_score += 1
-            else:
-                ct_score += 1
+            if round_winner == "T": t_score += 1
+            else: ct_score += 1
             continue
 
         rows.append({
@@ -354,8 +480,11 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
             "plant_site": plant_site,
             "plant_time_ms": plant_time_ms,
             "t_loadout_total": t_loadout_total,
+            "t_ult_count": t_ult_count,
+            "ct_ult_count": ct_ult_count,
             "first_kill_time_ms": first_kill_time_ms,
             "first_kill_victim_team": first_kill_victim_team,
+            "first_kill_site": first_kill_site,
             "t_score_start": t_score,
             "ct_score_start": ct_score,
             "atk_comp": ",".join(sorted(team_agents.get(effective_t, []))),
@@ -366,6 +495,7 @@ def parse_match_to_rows(match_data: dict) -> list[dict]:
             t_score += 1
         else:
             ct_score += 1
+
 
     return rows
 

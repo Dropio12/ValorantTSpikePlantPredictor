@@ -137,6 +137,10 @@ def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings
         "site_streak":           _site_streak(rounds),
         "last_had_plant":        _get_lag(rounds, 1, "had_plant", False),
         "first_kill_time_last":  _get_lag(rounds, 1, "first_kill_time_ms", -1) or -1,
+        # tactical features
+        "t_ult_count":           getattr(request, "t_ult_count", 0),
+        "ct_ult_count":          getattr(request, "ct_ult_count", 0),
+        "first_kill_site":       getattr(request, "first_kill_site", "NONE"),
     }
 
     df = pd.DataFrame([row])
@@ -145,6 +149,7 @@ def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings
         "last_site", "last_2_site", "last_3_site", "last_4_site", "last_5_site",
         "last_outcome", "last_2_outcome", "last_3_outcome", "last_4_outcome", "last_5_outcome",
         "last_planted_site", "last_planted_outcome",
+        "first_kill_site",
     ]
     for col in cat_cols:
         if col in df.columns:
