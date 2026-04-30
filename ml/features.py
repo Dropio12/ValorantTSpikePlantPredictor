@@ -206,6 +206,7 @@ BASE_FEATURE_COLS = [
     "is_repeat_site",
     # tactical features
     "t_ult_count", "ct_ult_count", "first_kill_site",
+    "econ_delta", "t_loadout_total", "ct_loadout_total",
     # kill timing
     "last_had_plant", "first_kill_time_last",
 ]

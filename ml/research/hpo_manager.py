@@ -13,21 +13,24 @@ import os
 def objective(trial, map_id, model_type):
     """Optuna objective function for a specific map and model type."""
     
-    # Define Search Space
+    # Define Search Space (Expanded for V3 Tactical Lift)
     if model_type == 'xgb':
         hyperparams = {
             'max_depth': trial.suggest_int('max_depth', 3, 10),
             'learning_rate': trial.suggest_float('learning_rate', 0.01, 0.3, log=True),
-            'n_estimators': trial.suggest_int('n_estimators', 100, 300),
+            'n_estimators': trial.suggest_int('n_estimators', 200, 500), # Increased for complex tactical signals
             'min_child_weight': trial.suggest_int('min_child_weight', 1, 10),
             'subsample': trial.suggest_float('subsample', 0.6, 1.0),
             'colsample_bytree': trial.suggest_float('colsample_bytree', 0.6, 1.0),
+            'gamma': trial.suggest_float('gamma', 0, 5), # Regularization for K-Fold
+            'alpha': trial.suggest_float('alpha', 0, 10),
+            'lambda': trial.suggest_float('lambda', 1, 10),
         }
     else: # RandomForest
         hyperparams = {
-            'n_estimators': trial.suggest_int('n_estimators', 100, 300),
-            'max_depth': trial.suggest_int('max_depth', 5, 20),
-            'min_samples_split': trial.suggest_int('min_samples_split', 2, 10),
+            'n_estimators': trial.suggest_int('n_estimators', 100, 400),
+            'max_depth': trial.suggest_int('max_depth', 5, 25),
+            'min_samples_split': trial.suggest_int('min_samples_split', 2, 12),
         }
 
     config = {
@@ -42,7 +45,7 @@ def objective(trial, map_id, model_type):
     loss, _ = train.run_experiment(config)
     return loss
 
-def run_deep_search(n_trials=50):
+def run_deep_search(n_trials=500):
     """Run HPO studies for every map in the dataset."""
     data_path = Path(__file__).parent / "research_data.pkl"
     with open(data_path, "rb") as f:
@@ -63,7 +66,7 @@ def run_deep_search(n_trials=50):
         for m_type in ['xgb', 'rf']:
             print(f"  Optimizing {m_type}...")
             study = optuna.create_study(direction="minimize")
-            study.optimize(lambda t: objective(t, map_id, m_type), n_trials=150)
+            study.optimize(lambda t: objective(t, map_id, m_type), n_trials=n_trials)
             
             if study.best_value < best_map_loss:
                 best_map_loss = study.best_value
@@ -102,4 +105,8 @@ def run_deep_search(n_trials=50):
 if __name__ == "__main__":
     # Ensure optuna output is a bit cleaner
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    run_deep_search(n_trials=150)
+    import sys
+    trials = 150
+    if len(sys.argv) > 1:
+        trials = int(sys.argv[1])
+    run_deep_search(n_trials=trials)

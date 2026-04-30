@@ -10,6 +10,16 @@ from pathlib import Path
 MODEL_PATH = Path(__file__).parent.parent / "ml" / "models" / "predictor.pkl"
 
 _artifact = None
+AGENT_ROLES = {
+    "Jett": "Duelist", "Phoenix": "Duelist", "Neon": "Duelist", "Raze": "Duelist", "Yoru": "Duelist", "Reyna": "Duelist", "Iso": "Duelist",
+    "Sova": "Initiator", "Breach": "Initiator", "Skye": "Initiator", "KAY/O": "Initiator", "Fade": "Initiator", "Gekko": "Initiator",
+    "Viper": "Controller", "Brimstone": "Controller", "Omen": "Controller", "Astra": "Controller", "Harbor": "Controller", "Clove": "Controller",
+    "Killjoy": "Sentinel", "Cypher": "Sentinel", "Sage": "Sentinel", "Chamber": "Sentinel", "Deadlock": "Sentinel", "Vyse": "Sentinel",
+    # internal codenames
+    "Veto": "Initiator", # Fade
+    "AggroBot": "Initiator", # Gekko
+    "Wraith": "Controller", # Omen
+}
 
 
 def load_model():
@@ -24,12 +34,12 @@ def load_model():
     return _artifact
 
 
-def _economy_type(t_loadout_total: int) -> str:
-    if t_loadout_total < 10_000:
-        return "eco"
-    elif t_loadout_total < 20_000:
-        return "force"
-    return "full"
+def _classify_economy(loadout_total: int) -> int:
+    """Standardized economy classification: Eco (0), Force (1), Full (2)."""
+    avg = loadout_total / 5.0
+    if avg < 2100: return 0
+    if avg < 3900: return 1
+    return 2
 
 
 def _get_lag(rounds, lag: int, field: str, default):
@@ -90,7 +100,9 @@ def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings
     round_num = request.t_score + request.ct_score
     half = int(round_num >= 12)
     score_diff = request.t_score - request.ct_score
-    economy_type = _economy_type(request.t_loadout_total)
+    
+    t_loadout = request.t_loadout_total
+    ct_loadout = getattr(request, "ct_loadout_total", 0) or (request.ct_score * 3000) # Fallback
 
     last_planted_site = _last_planted(rounds, "site", "NONE")
     last_planted_outcome = _last_planted(rounds, "outcome", "CT")
@@ -115,13 +127,19 @@ def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings
         "round_num":             round_num,
         "half":                  half,
         "score_diff":            score_diff,
-        "economy_type":          economy_type,
+        "att_buy_type":          _classify_economy(t_loadout),
+        "def_buy_type":          _classify_economy(ct_loadout),
+        "credit_diff":           t_loadout - ct_loadout,
         "last_site":             _get_lag(rounds, 1, "site", "NONE"),
         "last_outcome":          _get_lag(rounds, 1, "outcome", "CT"),
         "last_2_site":           _get_lag(rounds, 2, "site", "NONE"),
         "last_2_outcome":        _get_lag(rounds, 2, "outcome", "CT"),
         "last_3_site":           _get_lag(rounds, 3, "site", "NONE"),
         "last_3_outcome":        _get_lag(rounds, 3, "outcome", "CT"),
+        "last_4_site":           _get_lag(rounds, 4, "site", "NONE"),
+        "last_4_outcome":        _get_lag(rounds, 4, "outcome", "CT"),
+        "last_5_site":           _get_lag(rounds, 5, "site", "NONE"),
+        "last_5_outcome":        _get_lag(rounds, 5, "outcome", "CT"),
         "site_A_winrate":        site_winrate("A"),
         "site_B_winrate":        site_winrate("B"),
         "site_C_winrate":        site_winrate("C"),
@@ -135,13 +153,30 @@ def _build_feature_vector(request, feat_cols: list, map_name: str, meta_mappings
         "rounds_since_B":        _rounds_since_site(rounds, "B"),
         "rounds_since_C":        _rounds_since_site(rounds, "C"),
         "site_streak":           _site_streak(rounds),
+        "is_repeat_site":        int(last_planted_site == _get_lag(rounds, 1, "site", "NONE")),
         "last_had_plant":        _get_lag(rounds, 1, "had_plant", False),
         "first_kill_time_last":  _get_lag(rounds, 1, "first_kill_time_ms", -1) or -1,
         # tactical features
         "t_ult_count":           getattr(request, "t_ult_count", 0),
         "ct_ult_count":          getattr(request, "ct_ult_count", 0),
         "first_kill_site":       getattr(request, "first_kill_site", "NONE"),
+        "econ_delta":            t_loadout - ct_loadout,
+        "t_loadout_total":       t_loadout,
+        "ct_loadout_total":      ct_loadout,
     }
+
+    # Add role counts
+    atk_players = getattr(request, "atk_players", [])  # Expecting list of agent names
+    def_players = getattr(request, "def_players", [])
+    
+    for side, players in [("atk", atk_players), ("def", def_players)]:
+        counts = {"Duelist": 0, "Initiator": 0, "Controller": 0, "Sentinel": 0}
+        for a in players:
+            role = AGENT_ROLES.get(a)
+            if role in counts:
+                counts[role] += 1
+        for role, count in counts.items():
+            row[f"{side}_{role.lower()}"] = count
 
     df = pd.DataFrame([row])
     cat_cols = [

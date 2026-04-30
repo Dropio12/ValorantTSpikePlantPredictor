@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from sklearn.metrics import log_loss
+from sklearn.model_selection import StratifiedGroupKFold
 import time
 import os
 
@@ -70,45 +71,62 @@ def run_experiment(config=None):
         data = pickle.load(f)
         
     train_df, val_df = data["train"], data["val"]
+    full_df = pd.concat([train_df, val_df]).reset_index(drop=True)
     num_class = len(data["mappings"][data["label_col"]])
     
-    X_train, y_train = get_features(train_df, config)
-    X_val, y_val = get_features(val_df, config)
-    
-    # Re-apply map filter to labels if set in get_features via config
+    # Map filter support (MapExpert Mode)
     if config.get('map_id') is not None:
-        y_train = train_df.loc[X_train.index, data["label_col"]]
-        y_val = val_df.loc[X_val.index, data["label_col"]]
+        full_df = full_df[full_df['map'] == config['map_id']]
 
-    if len(X_train) == 0:
+    if len(full_df) == 0:
         return 999.0, 0.0
 
-    start_time = time.time()
-    model = get_model(num_class, config)
-    model.fit(X_train, y_train)
-    
-    y_prob = model.predict_proba(X_val)
-    
-    # Ensure y_prob has all classes (pad with 0s if map-specific training missed a site)
-    if y_prob.shape[1] < num_class:
-        full_prob = np.zeros((y_prob.shape[0], num_class))
-        # Find which classes are present in the model
-        classes_present = model.classes_
-        for i, class_idx in enumerate(classes_present):
-            full_prob[:, int(class_idx)] = y_prob[:, i]
-        y_prob = full_prob
+    X, y = get_features(full_df, config)
+    groups = full_df['match_id']
 
-    val_logloss = log_loss(y_val, y_prob, labels=range(num_class))
+    # StratifiedGroupKFold (n=5) to prevent match leakage
+    sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
     
-    # Save winning models if requested
+    cv_losses = []
+    start_time = time.time()
+    
+    # For HPO, we return the average log_loss across folds
+    # If save_model is True, we train on the full set after validation
+    
+    for train_idx, test_idx in sgkf.split(X, y, groups=groups):
+        X_train_fold, X_val_fold = X.iloc[train_idx], X.iloc[test_idx]
+        y_train_fold, y_val_fold = y.iloc[train_idx], y.iloc[test_idx]
+
+        model = get_model(num_class, config)
+        model.fit(X_train_fold, y_train_fold)
+        
+        y_prob = model.predict_proba(X_val_fold)
+        
+        # Padding for missing classes in folds
+        if y_prob.shape[1] < num_class:
+            full_prob = np.zeros((y_prob.shape[0], num_class))
+            classes_present = model.classes_
+            for i, class_idx in enumerate(classes_present):
+                full_prob[:, int(class_idx)] = y_prob[:, i]
+            y_prob = full_prob
+
+        fold_loss = log_loss(y_val_fold, y_prob, labels=range(num_class))
+        cv_losses.append(fold_loss)
+
+    avg_logloss = np.mean(cv_losses)
+    
+    # If final run (save_model=True), train on all data
     if config.get('save_model'):
+        final_model = get_model(num_class, config)
+        final_model.fit(X, y)
+        
         model_dir = Path(__file__).parent / "models"
         model_dir.mkdir(exist_ok=True)
         filename = f"{config.get('id', 'model')}_{config.get('map_id', 'global')}.pkl"
         with open(model_dir / filename, "wb") as f:
-            pickle.dump(model, f)
+            pickle.dump(final_model, f)
             
-    return val_logloss, time.time() - start_time
+    return avg_logloss, time.time() - start_time
 
 if __name__ == "__main__":
     # Internal baseline for script testing
